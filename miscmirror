@@ -8,6 +8,7 @@ use File::Path 'remove_tree';
 use File::Path 'make_path';
 use Term::ANSIColor;
 use IO::Handle;
+use Text::ParseWords;
 
 use Getopt::Long; Getopt::Long::Configure("pass_through");
 
@@ -19,10 +20,16 @@ my $command;
 my $prompt = basename($0);
 my $directory;
 my $distro;
+my $version;
+my $libc;
 my $dryrun;
 my $help;
+my $nonfree;
+my $multilib;
+my $proxy;
 my @cmd;
 my @urls;
+my @ignore;
 # }}}
 
 # helper functions {{{
@@ -45,11 +52,11 @@ sub logger {
 
 
     my $status = 0;
-    my $suffix = colored("info   ", "white");
-    $suffix    = colored("debug  ", "blue")   if $level == 2;
+    my $suffix = colored("info", "white");
+    $suffix    = colored("debug", "blue")   if $level == 2;
     $suffix    = colored("warning", "yellow") if $level == 3;
-    $suffix    = colored("fatal  ", "red")    if $level > 3;
-    my $message = "] $prompt $label $suffix | $msg\n";
+    $suffix    = colored("fatal", "red")    if $level > 3;
+    my $message = sprintf "] %s %s %-16s | %s\n", $prompt, $label, $suffix, $msg;
     if ($level > 2) {
         print(STDERR $message);
     } else {
@@ -62,7 +69,7 @@ sub logger {
     } elsif ($level >= 3) {
         $status = 2;
     }
-    exit 2 if $level > 4;
+    exit 2 if $level >= 4;
     return $status;
 }
 # }}}
@@ -73,34 +80,120 @@ sub print_usage {
     my @message;
 
     @message = (
-        "usage: $prompt [options]", "\n",
-        " "x2, "options:", "\n",
-        " "x4, "--action", "\n",
-        " "x8, "stat", "\n",
-        " "x8, "mirror, sync", "\n",
+        "usage: $prompt [COMMAND] [OPTIONS]", "\n",
         "\n",
-        " "x4, "--distro", "\n",
-        " "x8, "void-glibc", "\n",
-        " "x8, "void-musl", "\n",
-        " "x8, "alpine", " (WIP)", "\n",
-        " "x4, "--dry-run", "\n",
-        " "x4, "--help", "\n",
+        " "x2, "COMMANDS", "\n",
+        " "x4, sprintf("%-28s %s",
+            "help", "Print this message and exit"),
+            "\n",
+        " "x4, sprintf("%-28s %s",
+            "stat, check",
+            "Check the URL and give statics about the remote files"),
+            "\n",
+        " "x4, sprintf("%-28s %s",
+            "mirror, sync",
+            "Start the syncing / mirroring process"),
+            "\n",
+        "\n",
+        " "x2, "OPTIONS", "\n",
+        " "x4, sprintf("%-12s %-15s %s",
+            "--proxy", "HOSTNAME:PORT",
+            "Redirect rsync client to use a web proxy when connecting to an rsync daemon."),
+            "\n",
+        " "x4, sprintf("%-12s %-15s %s",
+            "--url", "URL",
+            "Custom URL(s) to fetch from instead of the hard-coded ones"),
+            "\n",
+        " "x4, sprintf("%-12s %-15s %s",
+            "--directory", "PATH",
+            "Custom output directory to store the fetched data rather than CWD"),
+            "\n",
+        " "x4, sprintf("%-12s %-15s %s",
+            "--distro", "NAME",
+            "Specify the Linux distro for mirroring. Available options: "),
+                " "x1, "void", ",",
+                " "x1, "alpine", " (WIP)",
+            "\n",
+        " "x4, sprintf("%-28s %s",
+            "--dry-run",
+            "Print the command without running it and exit."),
+            "\n",
+        "\n",
+        " "x4, "DISTRO SPECIFIC OPTIONS", "\n",
+        " "x6, "voidlinux", "\n",
+        " "x8, sprintf("%-10s %-13s %s",
+            "--libc", "NAME",
+            "Specify which libc you want. Available options: "),
+                " "x1, "glibc/gnu", ",",
+                " "x1, "musl",
+            "\n",
+        " "x6, "alpine", "\n",
+        " "x8, sprintf("%-10s %-13s %s",
+            "--version", "NUMBER",
+            "Specify which version of alpine linux do you want to mirror."),
+        "\n",
         # "WIP:"." "x2, "go",           " "x10, "\n",
         # "WIP:"." "x4, "mirror, sync", " "x10, "\n",
-        # "\n",
+        "\n",
     );
 
     print @message;
 }
 # }}}
 
+# pretty command output {{{
+sub pretty {
+    my ($command, $prompt) = @_;
+
+    my @lex = quotewords('\s+', 1, $command);
+    my @msg;
+    my $count = 0;
+    for my $key (@lex) {
+        # printf "== %s\n", $key;
+        # check if token starts and ends with same type of quote
+        if ($count == 0) {
+            push @msg, colored($key, 'green');
+            # } elsif ($count <= 2) {
+            #     push @msg, colored($key, 'white');
+        } else {
+            if (substr($key, 0, 1) eq '-' && substr($key, 1, 1) eq '-') {
+                push @msg,sprintf("\\\n%s", " "x4);
+                push @msg, colored($key, 'blue');
+                next;
+            } elsif ($key =~ /\*/) {
+                push @msg, colored($key, 'yellow');
+                next;
+            # } elsif ((substr($key, 0, 1) eq '*' || substr($key, -1, 1) eq '*')
+            #     || (substr($key, 0, 1) eq "'" && substr($key, -1, 1) eq "'")) {
+            #     push @msg, colored($key, 'yellow');
+            #     next;
+            } else {
+                push @msg,sprintf("\\\n%s", " "x4);
+                push @msg, $key;
+            }
+        }
+        $count++;
+    }
+
+    if ($prompt) {
+        $command = sprintf "%s %s", $prompt, "@msg";
+    } else {
+        $command = sprintf "] %s", "@msg";
+    }
+    return $command;
+}
+# }}}
+
 # runner {{{
 sub runner {
     my @cmd = @_;
-
     my $extra_prompt = "";
-    $extra_prompt = " [dry-run]" if $dryrun;
-    print "]$extra_prompt @cmd\n";
+
+    $extra_prompt = "[dry-run]" if $dryrun;
+
+    # print "]$extra_prompt @cmd\n";
+    my $message = pretty("@cmd", $extra_prompt);
+    printf "%s\n", $message;
     system @cmd unless $dryrun;
     my $err = $? >> 8;
     print "] [$command] failed\n" if $err;
@@ -115,9 +208,14 @@ sub runner {
 # flags {{{
 GetOptions(
     "url=s@"       => \@urls,
-    "action=s"     => \$command,
+    "ignore=s@"    => \@ignore,
     "distro=s"     => \$distro,
+    "proxy=s"      => \$proxy,
+    "libc=s"       => \$libc,
+    "version=s"    => \$version,
     "directory=s"  => \$directory,
+    "nonfree"      => \$nonfree,
+    "multilib"     => \$multilib,
     "dry-run"      => \$dryrun,
     "help"         => \$help,
 ) or logger({
@@ -126,18 +224,42 @@ GetOptions(
 });
 # }}}
 
+# proxy {{{
+if ($proxy) {
+    # NOTE: Your web proxy's configuration must support proxy connections to port 873.
+    $ENV{RSYNC_PROXY} = $proxy;
+}
+# }}}
+
 # worker functions {{{
 
-# sourcea handler {{{
+# source handler {{{
 sub source {
-    my ($distro, $fetch) = @_;
+    my ($distro, $libc, $version, $fetch) = @_;
     my ($mirror);
-    
-    my $mirror_void   = "rsync://repo.voidlinux.org/voidlinux/current";
-    my $mirror_alpine = "rsync://dl-cdn.alpinelinux.org/alpine/v3.23";
 
-    if ($distro =~ /void/ || $distro =~ /glibc/ || $distro =~ /musl/) {
+    if ($distro =~ /void/) {
+        $version = 3.23;
+    } elsif ($distro =~ /alpine/) {
+        $libc = "musl";
+    }
+    
+    my $mirror_void   = "rsync://repo-default.voidlinux.org/voidlinux/current";
+    $mirror_void = "rsync://repo-sync.voidlinux.org/voidlinux/current";
+
+    my $mirror_alpine = "rsync://dl-cdn.alpinelinux.org/alpine";
+
+    if ($version) {
+        $mirror_alpine .= sprintf("/%s", $version);
+    } else {
+        $mirror_alpine .= "/v3.23";
+    }
+
+    if ($distro =~ /void/) {
         $mirror = $mirror_void;
+        if ($libc =~ /musl/) {
+            $mirror .= "/musl";
+        }
     } elsif ($distro =~ /alpine/) {
         $mirror = $mirror_alpine;
     } else {
@@ -145,7 +267,7 @@ sub source {
     }
 
     if ($fetch) {
-        $fetch =~ s,http.*//,rsync://,;
+        $fetch =~ s,http.*//,rsync://,g;
         $mirror = $fetch;
     }
 
@@ -159,22 +281,21 @@ sub exclude {
     my (@exc, @_exc);
 
     # exclude archs, debug and other stuff {{{
+
+    # voidlinux {{{
     my @exclude_void_glibc = (
         "*.armv6l.xbps*",
         "*.armv7l.xbps*",
-        "*.i686.xbps*",
         "aarch64/*",
         "armv6l/*",
         "armv7l/*",
         "backup/*",
         "bootstrap/*",
         "debug/*",
-        "multilib/*",
         "musl/*",
         "nonfree/aarch64*",
         "nonfree/armv6l*",
         "nonfree/armv7l*",
-        "nonfree/multilib/*",
     );
     my @exclude_void_musl = (
         "*.armv6l-musl.xbps*",
@@ -187,12 +308,13 @@ sub exclude {
         "bootstrap/*",
         "debug/*",
         "debug/*",
-        "multilib/*",
         "nonfree/aarch64*",
         "nonfree/armv6l*",
         "nonfree/armv7l*",
-        "nonfree/multilib/*",
     );
+    # }}}
+
+    # alpine {{{
     my @exclude_alpine = (
         "aarch64/*",
         "armhf/*",
@@ -201,25 +323,80 @@ sub exclude {
         "ppc64le/*",
         "riscv64/*",
         "s390x/*",
-        "x86/*",
         # "x86_64/*",
     );
     # }}}
 
-    if ($distro eq "void-glibc" || $distro =~ /glibc/) {
-        @_exc = sort @exclude_void_glibc;
+    if ($distro =~ /void/) {
+        unless ($libc) {
+            logger({
+                level => 4,
+                text => sprintf("%s\n\t%s",
+                    "You need to specify which libc you want.",
+                    "valid options: --libc [glibc or musl]"
+                ),
+            });
+        }
     }
 
-    if ($distro eq "void-musl" || $distro =~ /musl/) {
-        @_exc = sort @exclude_void_musl;
+    if ($distro =~ /void/) {
+        if ($libc =~ /glibc/ || $libc =~ /gnu/) {
+            unless ($multilib) {
+                push @exclude_void_glibc, (
+                    "multilib/*",
+                    "*.i686.xbps*",
+                );
+            }
+            unless ($nonfree) {
+                push @exclude_void_glibc, (
+                    "nonfree/*",
+                );
+                unless ($multilib) {
+                    push @exclude_void_glibc, (
+                        "nonfree/multilib/*",
+                    );
+                }
+            }
+            @_exc = sort @exclude_void_glibc;
+        }
+        if ($libc =~ /musl/) {
+            unless ($multilib) {
+                push @exclude_void_musl, (
+                    "multilib/*",
+                    "*.i686-musl.xbps*",
+                );
+            }
+            unless ($nonfree) {
+                push @exclude_void_musl, (
+                    "nonfree/*",
+                );
+                unless ($multilib) {
+                    push @exclude_void_musl, (
+                        "nonfree/multilib/*",
+                    );
+                }
+            }
+            @_exc = sort @exclude_void_musl;
+        }
     }
 
-    if ($distro eq "alpine" || $distro =~ /alpine/) {
+    if ($distro =~ /alpine/) {
+        unless ($multilib) {
+            push @exclude_alpine, (
+                "x86/*",
+            );
+        }
         @_exc = sort @exclude_alpine;
     }
 
     foreach my $item (@_exc) {
         push @exc, "--exclude", "$item";
+    }
+
+    if (@ignore) {
+        foreach my $item (@ignore) {
+            push @exc, "--exclude", "$item";
+        }
     }
 
     return @exc;
@@ -228,12 +405,13 @@ sub exclude {
 
 # action handler {{{
 sub wrapper_rsync {
-    my ($action, $distro, $dir, $_fetch) = @_;
+    my ($action, $distro, $dir, $_fetch, $libc, $version) = @_;
     $dir //= "/tmp/";
+    logger({ level => 5, text => "no distro specified" }) unless $distro;
     my @exclude = exclude($distro);
-    my $fetch  = source($distro, $_fetch);
+    my $fetch  = source($distro, $libc, $version, $_fetch);
 
-    if ($action eq "stat" || $action eq "sync") {
+    if ($action =~ /stat/ || $action =~ /check/) {
         @cmd = (
             "rsync",
             "--verbose",
@@ -247,7 +425,7 @@ sub wrapper_rsync {
             @exclude,
             $fetch,
         );
-    } elsif ($action eq "mirror") {
+    } elsif ($action eq "mirror" || $action eq "sync") {
         @cmd = (
             "rsync",
             "--verbose",
@@ -262,6 +440,8 @@ sub wrapper_rsync {
             $fetch,
             $dir,
         );
+    } else {
+        logger({ level => 4, text => "invalid action: $action" });
     }
 
     runner @cmd;
@@ -273,7 +453,10 @@ sub wrapper_rsync {
 
 # main {{{
 
+$command = shift;
+
 if ($command) {
+    chomp $command;
     if ($command eq "help") {
         print_usage();
         exit 0;
@@ -282,7 +465,7 @@ if ($command) {
     logger({ level => 5, text => "missing action" });
 }
 
-wrapper_rsync($command, $distro, $directory, "@urls");
+wrapper_rsync($command, $distro, $directory, "@urls", $libc, $version);
 
 # }}}
 
